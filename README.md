@@ -1,11 +1,11 @@
 # deadeye
 
-Lightweight computer-use agent for Arch Linux + Hyprland. It captures the active monitor into memory, asks an OpenAI-compatible vision model for an action, executes it (including multiline code pasting), and includes silent keybind wrappers plus a RU/EN Tkinter setup wizard.
+Lightweight computer-use agent for Arch Linux + Hyprland. It captures the active monitor into memory, asks an OpenAI-compatible vision model for an action, executes it (including multiline code pasting), and includes silent keybind wrappers plus a RU/EN terminal setup wizard (TUI).
 
 ## 1. Install system packages (Arch Linux)
 
 ```sh
-sudo pacman -S --needed git tk grim wl-clipboard wtype ydotool jq python python-pip util-linux
+sudo pacman -S --needed git grim wl-clipboard wtype ydotool jq python python-pip util-linux
 sudo usermod -aG input "$USER"
 ```
 
@@ -30,7 +30,7 @@ git clone https://github.com/galikonn/deadeye.git ~/deadeye
 cd ~/deadeye
 ```
 
-## 4. Configure with the GUI wizard (recommended)
+## 4. Configure with the TUI wizard (recommended)
 
 ```sh
 ./install.sh
