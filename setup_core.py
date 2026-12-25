@@ -243,17 +243,11 @@ def write_wrappers(bin_dir: Path, project_dir: Path, language: str, fast_model: 
     return paths
 
 
-PACKAGE_COMMANDS = {"python3": "python", "tkinter": "tk", "grim": "grim", "wl-copy": "wl-clipboard", "wl-paste": "wl-clipboard", "wtype": "wtype", "ydotool": "ydotool", "flock": "util-linux", "hyprctl": "hyprland", "luac": "lua"}
+PACKAGE_COMMANDS = {"python3": "python", "grim": "grim", "wl-copy": "wl-clipboard", "wl-paste": "wl-clipboard", "wtype": "wtype", "ydotool": "ydotool", "flock": "util-linux", "hyprctl": "hyprland", "luac": "lua"}
 
 
 def missing_system_tools() -> list[str]:
-    missing = [name for name in PACKAGE_COMMANDS if shutil.which(name) is None]
-    try:
-        import tkinter  # noqa: F401
-    except ModuleNotFoundError:
-        if "tkinter" not in missing:
-            missing.append("tkinter")
-    return missing
+    return [name for name in PACKAGE_COMMANDS if shutil.which(name) is None]
 
 
 def pacman_command(missing: Iterable[str]) -> str:
