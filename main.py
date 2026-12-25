@@ -187,10 +187,18 @@ def main() -> int:
                 print(action.message or "Task completed.")
                 return 0
             if action.action == "ask_user":
+                msg = action.message or "User input required."
                 if args.dry_run:
-                    print(f"[dry-run] User input would be requested: {action.message or 'User input required.'}")
+                    print(f"[dry-run] User input would be requested: {msg}")
                     return 0
-                input((action.message or "User input required.") + " Press Enter to continue, or Ctrl+C to stop. ")
+                if not sys.stdin.isatty():
+                    print(f"Stopped: user input required without TTY: {msg}", file=sys.stderr)
+                    return 1
+                try:
+                    input(msg + " Press Enter to continue, or Ctrl+C to stop. ")
+                except EOFError:
+                    print(f"Stopped: EOF while waiting for user input: {msg}", file=sys.stderr)
+                    return 1
                 history.append("ask_user")
                 continue
             repeat_count = repeat_count + 1 if _same_action(previous_action, action, frame) else 1
