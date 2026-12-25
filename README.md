@@ -1,26 +1,71 @@
 # deadeye
 
-Minimal terminal-only computer-use loop for Arch Linux + Hyprland. It captures only the active monitor into memory, asks an OpenAI-compatible vision model for one JSON action, performs it, and repeats.
+Lightweight computer-use agent for Arch Linux + Hyprland. It captures the active monitor into memory, asks an OpenAI-compatible vision model for an action, executes it (including multiline code pasting), and includes silent keybind wrappers plus a RU/EN Tkinter setup wizard.
 
-## Install
+## 1. Install system packages (Arch Linux)
 
 ```sh
-sudo pacman -S grim wl-clipboard wtype ydotool jq python python-pip
+sudo pacman -S --needed git tk grim wl-clipboard wtype ydotool jq python python-pip util-linux
 sudo usermod -aG input "$USER"
-# Log out/in for the new input-group membership, then use Arch's user service:
+```
+
+> If `pacman` fails with `404` on package downloads, sync and update first with `sudo pacman -Syu` (avoid partial upgrades).
+
+**Log out and back in** (or reboot) before continuing so the `input` group applies to your active session.
+
+## 2. Enable `ydotool` (after re-login)
+
+```sh
+id -nG
 systemctl --user enable --now ydotool
 systemctl --user status ydotool
-cd "$HOME/App Projects/deadeye"
-python -m venv .venv
+```
+
+`id -nG` should contain `input`, and `ydotool.service` should stay `active (running)` without `/dev/uinput: Permission denied`.
+
+## 3. Clone the repository
+
+```sh
+git clone https://github.com/galikonn/deadeye.git ~/deadeye
+cd ~/deadeye
+```
+
+## 4. Configure with the GUI wizard (recommended)
+
+```sh
+./install.sh
+```
+
+To preview all changes without writing any files:
+
+```sh
+./install.sh --dry-run
+```
+
+The wizard lets you choose a language (RU/EN), configure your API key and models (saved to `.env` with mode `0600`), customize Hyprland keybinds (supports both Lua and classic `.conf`, creates a `.bak` backup), and generate silent wrappers in `~/.local/bin/`:
+
+* `SUPER + SHIFT + D` — `deadeye-once` (fast single-action mode)
+* `SUPER + SHIFT + C` — `deadeye-code` (multiline GUI code mode)
+* `SUPER + SHIFT + X` — `deadeye-stop` (emergency stop)
+
+## Manual setup (optional)
+
+Run these commands **inside** the cloned repository directory:
+
+```sh
+cd ~/deadeye
+python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 chmod 600 .env
 ```
 
-Edit `.env` with an OpenAI-compatible endpoint, key, and model. The Arch user unit is `/usr/lib/systemd/user/ydotool.service`; it normally provides `$XDG_RUNTIME_DIR/.ydotool_socket`. Set `YDOTOOL_SOCKET` only for a nonstandard socket. The agent uses ydotool 1.0.4's `click 0xC0` (left), `click 0xC1` (right), and `click -r 2 -D 30 0xC0` (double-click); scrolling uses `mousemove -w -- 0 DY`, with Page Up/Down as fallback.
+Edit `.env` with an OpenAI-compatible endpoint, API key, and model (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `SKYDIVE_MODEL`, `FALLBACK_MODELS`).
 
-## Run
+The Arch user unit is `/usr/lib/systemd/user/ydotool.service`; it normally provides `$XDG_RUNTIME_DIR/.ydotool_socket`. Set `YDOTOOL_SOCKET` only for a nonstandard socket. The agent uses ydotool 1.0.4's `click 0xC0` (left), `click 0xC1` (right), and `click -r 2 -D 30 0xC0` (double-click); scrolling uses `mousemove -w -- 0 DY`, with Page Up/Down as fallback.
+
+Run directly:
 
 ```sh
 . .venv/bin/activate
@@ -28,12 +73,22 @@ python main.py --task "Open a terminal and show the current date" --dry-run
 python main.py
 ```
 
-`--dry-run` still captures the screen and contacts the model, but performs no input. `--debug` additionally writes click-marked JPEGs to `/tmp/agent-debug/`.
+* `main.py --dry-run` still captures the screen and contacts the model, but performs no input (unlike `./install.sh --dry-run`, which only previews setup changes).
+* `main.py --debug` additionally writes click-marked JPEGs to `/tmp/agent-debug/`.
 
-Add this emergency stop binding to `~/.config/hypr/hyprland.conf` and reload Hyprland:
+## Safety & behavior
 
-```ini
-bind = SUPER SHIFT, X, exec, pkill -f "deadeye/main.py" && notify-send "deadeye" "Killed"
+The agent pauses before a configured password-manager class is captured, treats on-screen text as untrusted, asks before shell actions and dangerous `hyprctl dispatch` commands, and stops after `MAX_STEPS`. Avoid triggering it on windows containing passwords, tokens, or other secrets.
+
+## Logs & tests
+
+Wrappers run silently (no desktop notifications). If a bind does nothing, check:
+
+* `${XDG_RUNTIME_DIR:-/tmp}/deadeye-once.log`
+* `${XDG_RUNTIME_DIR:-/tmp}/deadeye-code.log`
+
+Run the test suite:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
 ```
-
-The agent pauses before a configured password-manager class is captured, treats on-screen text as untrusted, asks before shell actions and dangerous `hyprctl dispatch` commands, and stops after `MAX_STEPS`.
