@@ -4,11 +4,15 @@ from __future__ import annotations
 import contextlib
 import base64
 import io
+import inspect
+import os
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -48,15 +52,18 @@ _install_fallback_modules()
 import brain
 import main
 import wayland
+import watch
 from brain import Action, Brain, ModelsExhaustedError
 from config import Settings
 
 
-class FakeAPIError(Exception):
+class FakeAPIError(main.APIError):
     def __init__(self, status_code: int, body: object | None = None) -> None:
         self.status_code, self.body = status_code, body
         self.message = None
-        super().__init__(f"Error code: {status_code}")
+        # OpenAI's APIError constructor now requires an httpx.Request; these
+        # offline status-only fakes need only the base Exception initialization.
+        Exception.__init__(self, f"Error code: {status_code}")
 
 
 def settings(*, model: str = "primary", fallback: tuple[str, ...] = ("fallback",)) -> Settings:
@@ -251,6 +258,21 @@ class BrainTests(unittest.TestCase):
         self.assertEqual(calls, ["primary", "fallback"])
         sleep.assert_not_called()
 
+    def test_watch_fast_failover_uses_fallback_after_first_transient_error(self) -> None:
+        planner = self.planner(settings())
+        calls: list[str] = []
+        def decide(*_args: object, model: str | None = None, **_kwargs: object) -> Action:
+            calls.append(model or "")
+            if model == "primary":
+                raise FakeAPIError(503, {"error": {"message": "overloaded"}})
+            return Action(thought="ok", action="done")
+        planner.decide = decide  # type: ignore[method-assign]
+        with patch.object(brain, "_API_ERRORS", (FakeAPIError,)), \
+             patch.object(brain.time, "sleep") as sleep:
+            self.assertEqual(planner.decide_with_retry("t", b"x", "", fast_failover=True).action, "done")
+        self.assertEqual(calls, ["primary", "fallback"])
+        sleep.assert_not_called()
+
     def test_permanent_errors_do_not_retry_or_fallback_and_404_does(self) -> None:
         for code in (400, 401, 403):
             planner = self.planner(settings())
@@ -280,6 +302,21 @@ class BrainTests(unittest.TestCase):
         self.assertEqual(action.action, "done")
         payload = planner.client.chat.completions.create.call_args.kwargs["messages"][1]["content"][1]["image_url"]["url"]
         self.assertEqual(payload, "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"))
+        self.assertNotIn("reasoning_effort", planner.client.chat.completions.create.call_args.kwargs)
+
+    def test_watch_timeout_is_shorter_without_changing_default_client(self) -> None:
+        with patch.object(brain, "OpenAI") as client:
+            Brain(settings())
+            Brain(settings(), timeout=8.0)
+        self.assertEqual([call.kwargs["timeout"] for call in client.call_args_list], [20.0, 8.0])
+
+    def test_reasoning_effort_is_watch_only_and_google_endpoint_scoped(self) -> None:
+        planner = self.planner(replace(settings(model="gemini-3.1-flash-lite"),
+                                       base_url="https://generativelanguage.googleapis.com/v1beta/openai/"))
+        planner.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=Mock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"thought":"ok","action":"done","x":null,"y":null,"text":null,"replace":null,"press_enter":null,"keys":null,"scroll_y":null,"command":null,"message":null}'))])))))
+        with patch.object(brain, "_shrink_jpeg", return_value=b"jpeg"):
+            planner.decide("t", b"raw", "", reasoning_effort="medium")
+        self.assertEqual(planner.client.chat.completions.create.call_args.kwargs["reasoning_effort"], "medium")
 
     def test_decide_rejects_broken_shrink_contract(self) -> None:
         planner = self.planner(settings())
@@ -289,6 +326,143 @@ class BrainTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def test_watch_is_click_only_again(self) -> None:
+        self.assertIn("click the best answer", main.WATCH_DEFAULT_TASK)
+        self.assertIn("Do not type into free-response fields", main.WATCH_DEFAULT_TASK)
+        typed = Action(thought="fill field", action="click_and_type", x=5, y=5, text="answer")
+        self.assertEqual(main._watch_click_only(typed).action, "done")
+        clicked = Action(thought="choose", action="click", x=5, y=5)
+        self.assertIs(main._watch_click_only(clicked), clicked)
+
+    def test_watch_uses_short_cooldown_only_after_actions(self) -> None:
+        self.assertEqual(main._watch_cooldown_after_action(Action(thought="x", action="done")), 0.0)
+        self.assertEqual(main._watch_cooldown_after_action(Action(thought="x", action="click", x=1, y=1)), 0.4)
+
+    def test_watch_toggle_starts_fresh_log_without_reusing_stale_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pid_path, log_path = os.path.join(temp_dir, "watch.pid"), os.path.join(temp_dir, "watch.log")
+            with open(log_path, "w", encoding="utf-8") as stream:
+                stream.write("old session failure\n")
+            with patch.object(main, "_watch_paths", return_value=(pid_path, log_path)), \
+                 patch.object(main.subprocess, "Popen", return_value=SimpleNamespace(pid=424242)):
+                self.assertEqual(main._watch_toggle(), 0)
+            with open(log_path, encoding="utf-8") as stream:
+                self.assertEqual(stream.read(), "")
+            with open(pid_path, encoding="ascii") as stream:
+                self.assertEqual(stream.read(), "424242")
+
+    def test_watch_retries_same_frame_only_for_temporary_api_or_bad_json(self) -> None:
+        self.assertTrue(main._watch_retryable(ValueError("bad JSON")))
+        self.assertFalse(main._watch_retryable(FakeAPIError(503, {"error": {"message": "overloaded"}})))
+        self.assertFalse(main._watch_retryable(FakeAPIError(401, {"error": {"message": "unauthorized"}})))
+
+    def test_watch_filter_ignores_local_motion_and_noise(self) -> None:
+        detector = watch.ScreenChangeDetector()
+        baseline = (100,) * (96 * 54)
+        self.assertFalse(detector.observe(baseline))
+        cursor = list(baseline)
+        for index in range(30):
+            cursor[index] = 180
+        self.assertFalse(detector.observe(tuple(cursor)))
+        noise = tuple(115 if index % 11 == 0 else 100 for index in range(96 * 54))
+        self.assertFalse(detector.observe(noise))
+
+    def test_watch_filter_debounces_large_screen_change(self) -> None:
+        detector = watch.ScreenChangeDetector()
+        baseline = (100,) * (96 * 54)
+        changed = (190,) * (96 * 54)
+        self.assertFalse(detector.observe(baseline))
+        self.assertFalse(detector.observe(changed))
+        self.assertTrue(detector.observe(changed))
+        self.assertFalse(detector.observe(changed))
+
+    def test_watch_waits_until_animated_screen_stops_moving(self) -> None:
+        detector = watch.ScreenChangeDetector()
+        baseline = (100,) * (detector.width * detector.height)
+        detector.observe(baseline)
+        frame = list(baseline)
+        steps = []
+        for stop in (600, 630, 660, 690):
+            frame[:stop] = [190] * stop
+            steps.append(tuple(frame))
+        for animated in steps:
+            self.assertFalse(detector.observe(animated))
+        final_frame = steps[-1]
+        self.assertTrue(detector.observe(final_frame))
+        self.assertEqual(detector.last_motion_fraction, 0.0)
+
+    def test_watch_detects_content_change_in_small_region(self) -> None:
+        detector = watch.ScreenChangeDetector()
+        baseline = (100,) * (96 * 54)
+        changed = list(baseline)
+        # 12% of cells: a centered question panel while the rest of screen stays put.
+        for index in range(int(len(changed) * 0.12)):
+            changed[index] = 205
+        self.assertFalse(detector.observe(baseline))
+        self.assertFalse(detector.observe(tuple(changed)))
+        self.assertTrue(detector.observe(tuple(changed)))
+
+    def test_watch_grid_default_matches_detector_dimensions(self) -> None:
+        detector = watch.ScreenChangeDetector()
+        parameters = inspect.signature(watch.frame_grid).parameters
+        self.assertEqual((parameters["width"].default, parameters["height"].default),
+                         (detector.width, detector.height))
+
+    def test_watch_analyzes_initial_frame_then_waits_for_change(self) -> None:
+        detector = watch.ScreenChangeDetector()
+        initial = (100,) * (detector.width * detector.height)
+        changed = (190,) * (detector.width * detector.height)
+        should_decide, is_initial = main._watch_should_decide(detector, initial, True)
+        self.assertTrue(should_decide)
+        self.assertTrue(is_initial)
+        should_decide, is_initial = main._watch_should_decide(detector, initial, False)
+        self.assertFalse(should_decide)
+        self.assertFalse(is_initial)
+        self.assertEqual(main._watch_should_decide(detector, changed, False), (False, False))
+        self.assertEqual(main._watch_should_decide(detector, changed, False), (True, False))
+
+    def test_watch_hysteresis_ignores_answer_highlight_but_keeps_new_question(self) -> None:
+        detector = watch.ScreenChangeDetector(changed_fraction=0.25)
+        baseline = (100,) * (detector.width * detector.height)
+        highlight = list(baseline)
+        question = list(baseline)
+        for index in range(int(len(baseline) * 0.19)):
+            highlight[index] = 190
+        for index in range(int(len(baseline) * 0.46)):
+            question[index] = 190
+        detector.observe(baseline)
+        self.assertFalse(detector.observe(tuple(highlight)))
+        self.assertFalse(detector.observe(tuple(highlight)))
+        self.assertFalse(detector.observe(tuple(question)))
+        self.assertTrue(detector.observe(tuple(question)))
+
+    def test_watch_restores_small_change_sensitivity_after_answer_highlight(self) -> None:
+        detector = watch.ScreenChangeDetector(changed_fraction=0.25)
+        baseline = (100,) * (detector.width * detector.height)
+        highlight = list(baseline)
+        next_question = list(baseline)
+        for index in range(int(len(baseline) * 0.19)):
+            highlight[index] = 190
+        # A new screen can alter a smaller area than the answer highlight.
+        for index in range(int(len(baseline) * 0.19), int(len(baseline) * 0.31)):
+            next_question[index] = 190
+        detector.baseline = baseline
+        self.assertFalse(main._watch_observe(detector, tuple(highlight)))
+        self.assertEqual(detector.changed_fraction, 0.09)
+        self.assertFalse(main._watch_observe(detector, tuple(next_question)))
+        self.assertTrue(main._watch_observe(detector, tuple(next_question)))
+
+    def test_watch_restores_sensitivity_when_click_has_no_visible_effect(self) -> None:
+        detector = watch.ScreenChangeDetector(changed_fraction=0.25)
+        baseline = (100,) * (detector.width * detector.height)
+        self.assertFalse(main._watch_observe(detector, baseline))
+        self.assertEqual(detector.changed_fraction, 0.09)
+        changed = list(baseline)
+        for index in range(int(len(changed) * 0.12)):
+            changed[index] = 190
+        self.assertFalse(main._watch_observe(detector, tuple(changed)))
+        self.assertTrue(main._watch_observe(detector, tuple(changed)))
+
     def test_is_ab_cycle_detects_ping_pong_but_not_identical_actions(self) -> None:
         frame = wayland.Frame(b"", 1920, 1080, {"width": 1920, "height": 1080, "scale": 1, "x": 0, "y": 0})
         first, second = Action(thought="a", action="click", x=100, y=100), Action(thought="b", action="click", x=800, y=800)

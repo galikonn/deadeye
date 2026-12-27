@@ -198,16 +198,17 @@ def _shrink_jpeg(jpeg: bytes, max_size: tuple[int, int] = (1280, 720), quality: 
 
 
 class Brain:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, timeout: float = 20.0) -> None:
         kwargs: dict[str, Any] = {"api_key": settings.api_key}
         if settings.base_url:
             kwargs["base_url"] = settings.base_url
         # SDK retries would multiply our explicit retry/fallback policy.
-        self.settings, self.client = settings, OpenAI(**kwargs, max_retries=0, timeout=20.0)
+        self.settings, self.client = settings, OpenAI(**kwargs, max_retries=0, timeout=timeout)
         self._exhausted_models: set[str] = set()
         self._working_model: str | None = None
 
-    def decide(self, task: str, jpeg: bytes, context: str, repair: bool = False, model: str | None = None) -> Action:
+    def decide(self, task: str, jpeg: bytes, context: str, repair: bool = False,
+               model: str | None = None, reasoning_effort: str | None = None) -> Action:
         shrunk = _shrink_jpeg(jpeg)
         if isinstance(shrunk, str):
             raise TypeError("_shrink_jpeg() must return bytes")
@@ -216,12 +217,18 @@ class Brain:
         user_text = f"Task: {task}\nRecent step metadata (may be empty):\n{context}\n"
         if repair:
             user_text += "Your previous response was invalid. Emit only the required complete JSON object.\n"
+        request_args: dict[str, Any] = {}
+        endpoint = (self.settings.base_url or "").lower()
+        effective_model = model or self.settings.model
+        if reasoning_effort and "generativelanguage.googleapis.com" in endpoint and effective_model.lower().startswith("gemini-3"):
+            request_args["reasoning_effort"] = reasoning_effort
         completion = self.client.chat.completions.create(
-            model=model or self.settings.model,
+            model=effective_model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": [
                 {"type": "text", "text": user_text},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}},
             ]}],
+            **request_args,
         )
         content = completion.choices[0].message.content
         if not content:
@@ -232,15 +239,19 @@ class Brain:
         configured = (self.settings.model, *self.settings.fallback_models)
         return any(item and item != model and item not in self._exhausted_models for item in configured)
 
-    def _decide_model(self, model: str, task: str, jpeg: bytes, context: str) -> Action:
+    def _decide_model(self, model: str, task: str, jpeg: bytes, context: str,
+                      reasoning_effort: str | None = None, fast_failover: bool = False) -> Action:
         for attempt in range(4):
             try:
                 try:
-                    return self.decide(task, jpeg, context, model=model)
+                    return self.decide(task, jpeg, context, model=model, reasoning_effort=reasoning_effort)
                 except (ValueError, json.JSONDecodeError):
-                    return self.decide(task, jpeg, context, repair=True, model=model)
+                    return self.decide(task, jpeg, context, repair=True, model=model,
+                                       reasoning_effort=reasoning_effort)
             except _API_ERRORS as exc:
                 if _is_hard_quota(exc) or not _is_transient(exc) or attempt == 3:
+                    raise
+                if fast_failover and self._has_other_model(model):
                     raise
                 retry_after = _retry_delay_seconds(exc)
                 if (
@@ -265,14 +276,15 @@ class Brain:
             raise ModelsExhaustedError("All configured models are exhausted by long-lived quota; stop and try again after reset.")
         return candidates
 
-    def decide_with_retry(self, task: str, jpeg: bytes, context: str) -> Action:
+    def decide_with_retry(self, task: str, jpeg: bytes, context: str, *,
+                          reasoning_effort: str | None = None, fast_failover: bool = False) -> Action:
         candidates = self._candidate_models()
         for index, model in enumerate(candidates):
             if model in self._exhausted_models:
                 print(f"API skipping exhausted model {model!r}.", file=sys.stderr)
                 continue
             try:
-                action = self._decide_model(model, task, jpeg, context)
+                action = self._decide_model(model, task, jpeg, context, reasoning_effort, fast_failover)
                 self._working_model = model
                 return action
             except _API_ERRORS as exc:

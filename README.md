@@ -47,6 +47,9 @@ The wizard lets you choose a language (RU/EN), configure your API key and models
 * `SUPER + SHIFT + D` — `deadeye-once` (fast single-action mode)
 * `SUPER + SHIFT + C` — `deadeye-code` (multiline GUI code mode)
 * `SUPER + SHIFT + X` — `deadeye-stop` (emergency stop)
+* `SUPER + SHIFT + W` — toggle watch mode (one API decision after a stable screen change)
+
+Watch mode checks a 96×54 grayscale grid every 300 ms, requires a 9% changed-cell ratio in two consecutive frames, then makes one decision and waits 1.75 seconds before observing again. Its log and PID file are under `${XDG_RUNTIME_DIR:-/tmp}/deadeye-watch.*`.
 
 ## Manual setup (optional)
 

@@ -3,17 +3,186 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import signal
+import subprocess
 import sys
 import time
 from collections import deque
 from dataclasses import replace
 
-from brain import Action, Brain, api_error_detail, is_permanent_api_error
+from brain import Action, Brain, ModelsExhaustedError, api_error_detail
 from config import Settings, load_settings
 from openai import APIError
 from wayland import (Frame, WaylandError, active_monitor, active_window, capture, click,
                      click_and_type, hotkey, hypr_dispatch, monitors, move_cursor, normalize_hotkey,
                      save_debug, scroll, shell, text_metadata, type_text)
+from watch import ScreenChangeDetector, frame_grid
+
+WATCH_PID_NAME = "deadeye-watch.pid"
+WATCH_LOG_NAME = "deadeye-watch.log"
+WATCH_INTERVAL = 0.30
+WATCH_COOLDOWN = 0.40
+WATCH_API_TIMEOUT = 8.0
+WATCH_REASONING_EFFORT = "medium"
+WATCH_DEFAULT_TASK = (
+    "A new quiz screen may have appeared after the user advanced. Read the current question and visible choices, "
+    "then click the best answer once. Do not type into free-response fields. "
+    "If the screen is still loading or no answer is clear, return done without clicking."
+)
+
+
+def _watch_paths() -> tuple[str, str]:
+    runtime = os.getenv("XDG_RUNTIME_DIR", "/tmp")
+    return os.path.join(runtime, WATCH_PID_NAME), os.path.join(runtime, WATCH_LOG_NAME)
+
+
+def _watch_should_decide(detector: ScreenChangeDetector, grid: tuple[int, ...], initial_pending: bool) -> tuple[bool, bool]:
+    """Analyze the first frame immediately, then require detector debounce for later frames."""
+    if initial_pending:
+        if detector.baseline is None:
+            detector.baseline = grid
+        return True, True
+    return detector.observe(grid), False
+
+
+def _watch_retryable(exc: Exception) -> bool:
+    # API retries and model failover are handled inside Brain; only malformed
+    # JSON gets one extra same-frame repair attempt here.
+    return isinstance(exc, ValueError)
+
+
+def _watch_observe(detector: ScreenChangeDetector, grid: tuple[int, ...]) -> bool:
+    changed = detector.observe(grid)
+    if not changed and detector.changed_fraction > 0.09:
+        if 0.09 <= detector.last_fraction < detector.changed_fraction:
+            # Rebase a settled answer highlight, then restore sensitivity for smaller screens.
+            detector.baseline = grid
+        # Also restore sensitivity when the click caused no visible highlight.
+        detector.changed_fraction = 0.09
+    return changed
+
+
+def _watch_threshold_after_action(action: Action) -> float:
+    if action.action in {"click", "double_click", "right_click"}:
+        return 0.25
+    return 0.09
+
+
+def _watch_cooldown_after_action(action: Action) -> float:
+    return 0.0 if action.action == "done" else WATCH_COOLDOWN
+
+
+def _watch_toggle() -> int:
+    pid_path, log_path = _watch_paths()
+    try:
+        with open(pid_path, encoding="ascii") as stream:
+            pid = int(stream.read().strip())
+        if pid > 1:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as stream:
+                    cmdline = stream.read().replace(b"\0", b" ")
+                if b"--watch" in cmdline and b"main.py" in cmdline:
+                    os.kill(pid, signal.SIGTERM)
+                    print("Watch mode stopped.")
+                    return 0
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+    except (FileNotFoundError, ValueError):
+        pass
+    with open(log_path, "wb") as log_stream:
+        process = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "--watch"],
+                                   stdin=subprocess.DEVNULL, stdout=log_stream,
+                                   stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+                                   cwd=os.path.dirname(os.path.abspath(__file__)))
+    with open(pid_path, "w", encoding="ascii") as stream:
+        stream.write(str(process.pid))
+    print("Watch mode started.")
+    return 0
+
+
+def _watch_loop(settings: Settings, task: str) -> int:
+    try:
+        brain = Brain(settings, timeout=WATCH_API_TIMEOUT)
+    except Exception as exc:
+        print(f"[watch] could not initialize model client ({type(exc).__name__}): {exc}", file=sys.stderr, flush=True)
+        return 1
+    detector = ScreenChangeDetector()
+    initial_pending = True
+    pending_frame: tuple[Frame, str, bool] | None = None
+    pending_retries = 0
+    print("Watch active: analyzing current screen, then waiting for stable changes.", flush=True)
+    try:
+        while True:
+            try:
+                window = active_window()
+                window_class = str(window.get("class", ""))
+                if window_class.lower() in settings.blacklist_classes:
+                    time.sleep(WATCH_INTERVAL)
+                    continue
+                if pending_frame is None:
+                    frame = capture(active_monitor(window, monitors()))
+                    grid = frame_grid(frame.jpeg, detector.width, detector.height)
+                    if initial_pending:
+                        should_decide, initial = _watch_should_decide(detector, grid, True)
+                    else:
+                        should_decide, initial = _watch_observe(detector, grid), False
+                    if should_decide:
+                        detector.baseline = grid
+                        pending_frame = (frame, window_class, initial)
+                        pending_retries = 0
+                        if initial:
+                            print("[watch] initial screen", flush=True)
+                        else:
+                            print(f"[watch] stable screen change: {detector.last_fraction:.1%} of grid; "
+                                  f"frame motion={detector.last_motion_fraction:.1%}", flush=True)
+                if pending_frame is not None:
+                    frame, window_class, initial = pending_frame
+                    api_started = time.perf_counter()
+                    try:
+                        action = _watch_click_only(_apply_enter_policy(
+                            brain.decide_with_retry(task, frame.jpeg,
+                                "watch: user advanced to a stable new screen",
+                                reasoning_effort=WATCH_REASONING_EFFORT, fast_failover=True), task))
+                    except (APIError, ValueError) as exc:
+                        api_elapsed = time.perf_counter() - api_started
+                        if _watch_retryable(exc) and pending_retries < 1:
+                            pending_retries += 1
+                            print(f"[watch] decision failed after {api_elapsed:.2f}s ({type(exc).__name__}); "
+                                  f"retrying same frame {pending_retries}/1", file=sys.stderr, flush=True)
+                            time.sleep(1.0)
+                            continue
+                        print(f"[watch] decision failed after {api_elapsed:.2f}s; waiting for next screen: {exc}",
+                              file=sys.stderr, flush=True)
+                        pending_frame = None
+                        initial_pending = False
+                        continue
+                    except ModelsExhaustedError as exc:
+                        api_elapsed = time.perf_counter() - api_started
+                        print(f"[watch] models unavailable after {api_elapsed:.2f}s; waiting for next screen: {exc}",
+                              file=sys.stderr, flush=True)
+                        pending_frame = None
+                        initial_pending = False
+                        continue
+                    api_elapsed = time.perf_counter() - api_started
+                    pending_frame = None
+                    pending_retries = 0
+                    initial_pending = False
+                    print(f"[watch] {_action_log(action, frame, window_class, settings.terminal_classes)} "
+                          f"(api={api_elapsed:.2f}s)", flush=True)
+                    _execute(action, frame, window_class, settings, False, False)
+                    detector.changed_fraction = _watch_threshold_after_action(action)
+                    cooldown = _watch_cooldown_after_action(action)
+                    if cooldown:
+                        time.sleep(cooldown)
+                time.sleep(WATCH_INTERVAL)
+            except Exception as exc:
+                print(f"[watch] step failed ({type(exc).__name__}): {exc}", file=sys.stderr, flush=True)
+                # Keep a queued frame across capture/window hiccups; a failed action has
+                # already cleared it before execution, so it cannot duplicate a click.
+                time.sleep(1.0)
+    except KeyboardInterrupt:
+        return 0
 
 
 def _confirm(prompt: str) -> bool:
@@ -32,6 +201,10 @@ def _needs_hypr_confirmation(command: str) -> bool:
 def _task_requests_enter(task: str) -> bool:
     """Permit a final Return only for an explicit submit/send/run intent."""
     task = task.lower()
+    if re.search(r"\b(?:do not|don't|never)\s+(?:press enter|submit|send|run|execute)\b", task):
+        return False
+    if re.search(r"\bне\s+(?:нажимай|нажимать|отправляй|отправлять|запускай|запускать|выполняй|выполнять)\b", task):
+        return False
     markers = ("submit", "send", "run", "execute", "press enter", "нажми enter", "отправ", "запуст", "выполн")
     return any(marker in task for marker in markers)
 
@@ -39,6 +212,12 @@ def _task_requests_enter(task: str) -> bool:
 def _apply_enter_policy(action: Action, task: str) -> Action:
     if action.action in {"type", "click_and_type"} and action.press_enter and not _task_requests_enter(task):
         return replace(action, press_enter=False)
+    return action
+
+
+def _watch_click_only(action: Action) -> Action:
+    if action.action in {"type", "click_and_type"}:
+        return Action(thought="watch mode is click-only", action="done")
     return action
 
 
@@ -152,15 +331,25 @@ def main() -> int:
     parser.add_argument("--debug", action="store_true", help="write click-marked frames to /tmp/agent-debug")
     parser.add_argument("--once", action="store_true", help="Exit right after the first executed action")
     parser.add_argument("--model", help="override SKYDIVE_MODEL for this invocation; configured fallbacks still apply")
+    parser.add_argument("--watch-toggle", action="store_true", help="toggle the background screen observer")
+    parser.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    task = args.task or input("Task: ").strip()
+    if args.watch_toggle:
+        return _watch_toggle()
+    task = args.task or (WATCH_DEFAULT_TASK if args.watch else input("Task: ").strip())
     if not task:
         print("No task supplied.", file=sys.stderr)
         return 2
-    settings = load_settings()
+    try:
+        settings = load_settings()
+    except RuntimeError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
     if args.model:
         settings = replace(settings, model=args.model)
     os.environ.setdefault("YDOTOOL_SOCKET", settings.ydotool_socket)
+    if args.watch:
+        return _watch_loop(settings, task or WATCH_DEFAULT_TASK)
     brain, history = Brain(settings), deque(maxlen=10)
     previous_action: Action | None = None
     repeat_count = 0
