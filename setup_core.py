@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import shlex
 import shutil
@@ -27,6 +28,7 @@ class Bindings:
     once: str = "SUPER+SHIFT+D"
     code: str = "SUPER+SHIFT+C"
     stop: str = "SUPER+SHIFT+X"
+    watch: str = "SUPER+SHIFT+W"
 
 
 @dataclass(frozen=True)
@@ -93,8 +95,9 @@ def normalize_hotkey(value: str) -> str:
 
 
 def validate_bindings(bindings: Bindings) -> Bindings:
-    normalized = Bindings(*(normalize_hotkey(value) for value in (bindings.once, bindings.code, bindings.stop)))
-    if len({normalized.once, normalized.code, normalized.stop}) != 3:
+    normalized = Bindings(*(normalize_hotkey(value) for value in
+                            (bindings.once, bindings.code, bindings.stop, bindings.watch)))
+    if len({normalized.once, normalized.code, normalized.stop, normalized.watch}) != 4:
         raise ValueError("Deadeye hotkeys must be unique")
     return normalized
 
@@ -166,21 +169,35 @@ if pkill -TERM -f '[d]eadeye/main\\.py' 2>/dev/null; then
   pkill -KILL -f '[d]eadeye/main\\.py' 2>/dev/null || true
 fi
 """
+    watch = f"""#!/usr/bin/env bash
+set -u
+umask 077
+
+PROJECT_DIR={project}
+RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/tmp}}"
+LOG_FILE="$RUNTIME_DIR/deadeye-watch-toggle.log"
+cd "$PROJECT_DIR" || exit 1
+"$PROJECT_DIR/.venv/bin/python" -u "$PROJECT_DIR/main.py" --watch-toggle >>"$LOG_FILE" 2>&1
+"""
     return {
         "deadeye-once": common.format(project=project, log="deadeye-once.log", task=once_task, model=shlex.quote(fast_model)),
         "deadeye-code": common.format(project=project, log="deadeye-code.log", task=code_task, model=shlex.quote(code_model)),
         "deadeye-stop": stop,
+        "deadeye-watch": watch,
     }
 
 
 def binding_block(target: ConfigTarget, bindings: Bindings, bin_dir: Path) -> str:
     bindings = validate_bindings(bindings)
-    paths = {"once": bin_dir / "deadeye-once", "code": bin_dir / "deadeye-code", "stop": bin_dir / "deadeye-stop"}
-    values = ((bindings.once, paths["once"]), (bindings.code, paths["code"]), (bindings.stop, paths["stop"]))
+    paths = {"once": bin_dir / "deadeye-once", "code": bin_dir / "deadeye-code",
+             "stop": bin_dir / "deadeye-stop", "watch": bin_dir / "deadeye-watch"}
+    values = ((bindings.once, paths["once"]), (bindings.code, paths["code"]),
+              (bindings.stop, paths["stop"]), (bindings.watch, paths["watch"]))
     if target.kind == "lua":
-        rows = [f'hl.bind("{_lua_key(key)}", hl.dsp.exec_cmd("{path}"))' for key, path in values]
+        rows = [f'hl.bind("{_lua_key(key)}", hl.dsp.exec_cmd({json.dumps(shlex.quote(str(path)))}))'
+                for key, path in values]
         return "\n".join([f"-- {BLOCK_BEGIN}", *rows, f"-- {BLOCK_END}", ""])
-    rows = [f"bind = {key.replace('+', ' ')}, exec, {path}" for key, path in values]
+    rows = [f"bind = {key.replace('+', ' ')}, exec, {shlex.quote(str(path))}" for key, path in values]
     return "\n".join([f"# {BLOCK_BEGIN}", *rows, f"# {BLOCK_END}", ""])
 
 
@@ -195,7 +212,7 @@ def _without_deadeye_block(text: str) -> str:
             if BLOCK_END in line:
                 in_block = False
             continue
-        if not re.search(r"deadeye-(once|code|stop)", line):
+        if not re.search(r"deadeye-(once|code|stop|watch)", line):
             lines.append(line)
     return "\n".join(lines).rstrip() + ("\n" if lines else "")
 

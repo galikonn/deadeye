@@ -31,7 +31,7 @@ class SetupCoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             paths = core.write_wrappers(root / "bin", root / "project", "en", "fast", "code")
-            self.assertEqual(len(paths), 3)
+            self.assertEqual(len(paths), 4)
             for path in paths:
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("/home/arch", text)
@@ -40,6 +40,7 @@ class SetupCoreTests(unittest.TestCase):
                 subprocess.run(["bash", "-n", str(path)], check=True)
             self.assertIn("--once --model fast", paths[0].read_text(encoding="utf-8"))
             self.assertIn("kill -TERM", paths[2].read_text(encoding="utf-8"))
+            self.assertIn("--watch-toggle", paths[3].read_text(encoding="utf-8"))
 
     def test_lua_config_update_idempotent_and_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -52,6 +53,8 @@ class SetupCoreTests(unittest.TestCase):
             second = core.update_hypr_config(target, bindings, root / "bin")
             self.assertEqual(first, second)
             self.assertEqual(second.count(core.BLOCK_BEGIN), 1)
+            self.assertIn('SUPER + SHIFT + W', second)
+            self.assertIn('deadeye-watch', second)
             self.assertTrue(config.with_suffix(".lua.bak").exists())
             config.write_text('hl.bind("SUPER + SHIFT + D", hl.dsp.exec_cmd("other"))\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"SUPER\+SHIFT\+D"):
@@ -64,6 +67,7 @@ class SetupCoreTests(unittest.TestCase):
             target = core.ConfigTarget(config, "conf")
             preview = core.update_hypr_config(target, core.Bindings(), root / "bin", dry_run=True)
             self.assertIn("bind = SUPER SHIFT D, exec", preview)
+            self.assertIn("bind = SUPER SHIFT W, exec", preview)
             self.assertFalse(config.exists())
             paths = core.write_wrappers(root / "bin", root / "project", "ru", "fast", "code", dry_run=True)
             self.assertFalse(any(path.exists() for path in paths))
@@ -73,7 +77,15 @@ class SetupCoreTests(unittest.TestCase):
 
     def test_duplicate_hotkeys_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "unique"):
-            core.validate_bindings(core.Bindings("SUPER+SHIFT+D", "SUPER+SHIFT+D", "SUPER+SHIFT+X"))
+            core.validate_bindings(core.Bindings("SUPER+SHIFT+D", "SUPER+SHIFT+C", "SUPER+SHIFT+X", "SUPER+SHIFT+D"))
+
+    def test_binding_paths_with_spaces_are_shell_quoted(self) -> None:
+        target = core.ConfigTarget(Path("/tmp/keybinds.lua"), "lua")
+        lua = core.binding_block(target, core.Bindings(), Path("/home/test user/.local/bin"))
+        self.assertIn('exec_cmd("\'/home/test user/.local/bin/deadeye-watch\'")', lua)
+        conf = core.binding_block(core.ConfigTarget(Path("/tmp/hyprland.conf"), "conf"),
+                                  core.Bindings(), Path("/home/test user/.local/bin"))
+        self.assertIn("exec, '/home/test user/.local/bin/deadeye-watch'", conf)
 
 
 if __name__ == "__main__":

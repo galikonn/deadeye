@@ -91,6 +91,7 @@ UI_TEXT = {
         "bind_once_desc": "одно действие",
         "bind_code_desc": "код в GUI",
         "bind_stop_desc": "стоп",
+        "bind_watch_desc": "автонаждение при смене экрана",
         "all_tools_ok": "Все нужные системные пакеты установлены",
         "copy_pacman": "Копировать команду pacman",
         "copied": "Команда pacman скопирована в буфер (wl-copy)",
@@ -131,6 +132,7 @@ UI_TEXT = {
         "bind_once_desc": "single action",
         "bind_code_desc": "GUI code",
         "bind_stop_desc": "stop",
+        "bind_watch_desc": "watch for screen changes",
         "all_tools_ok": "All required system packages are installed",
         "copy_pacman": "Copy pacman command",
         "copied": "Copied pacman command to clipboard (wl-copy)",
@@ -270,6 +272,7 @@ class SetupTUI:
         self.once = "SUPER+SHIFT+D"
         self.code_bind = "SUPER+SHIFT+C"
         self.stop = "SUPER+SHIFT+X"
+        self.watch_bind = "SUPER+SHIFT+W"
         self.write_files = True
         self.reload = False
         self.make_venv = False
@@ -336,10 +339,11 @@ class SetupTUI:
             self.home / ".local/bin/deadeye-once",
             self.home / ".local/bin/deadeye-code",
             self.home / ".local/bin/deadeye-stop",
+            self.home / ".local/bin/deadeye-watch",
             target.path,
         ]
         try:
-            bindings = core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop))
+            bindings = core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop, self.watch_bind))
             block = core.binding_block(target, bindings, self.home / ".local" / "bin")
         except ValueError as exc:
             block = f"{self.t('conflict')}: {exc}"
@@ -358,7 +362,7 @@ class SetupTUI:
         if self.page == 1:
             return ["provider", "api_key", "api_toggle", "base_url", "fast", "code", "nav_back", "nav_next"]
         if self.page == 2:
-            return ["once", "code_bind", "stop", "nav_back", "nav_next"]
+            return ["once", "code_bind", "stop", "watch_bind", "nav_back", "nav_next"]
         items: list[str] = []
         if missing and shutil.which("wl-copy"):
             items.append("copy_pacman")
@@ -532,11 +536,12 @@ class SetupTUI:
                 ("once", "deadeye-once", self._ui("bind_once_desc"), self.once),
                 ("code_bind", "deadeye-code", self._ui("bind_code_desc"), self.code_bind),
                 ("stop", "deadeye-stop", self._ui("bind_stop_desc"), self.stop),
+                ("watch_bind", "deadeye-watch", self._ui("bind_watch_desc"), self.watch_bind),
             ):
                 self._draw_row(stdscr, cy, inner_x, inner_w, f"{name}  ({desc})", val, current == item_id, self._pair(C_ACCENT))
                 cy += 2
             try:
-                core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop))
+                core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop, self.watch_bind))
                 safe_add(stdscr, cy + 1, inner_x, f"●  {self._ui('bind_ok')}", self._pair(C_OK))
             except ValueError as exc:
                 safe_add(stdscr, cy + 1, inner_x, f"●  {self.t('conflict')}: {exc}", self._pair(C_ERR))
@@ -832,7 +837,7 @@ class SetupTUI:
         fallbacks = preset.get("fallbacks") or ",".join((code_model, "gemini-flash-lite-latest"))
 
         try:
-            bindings = core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop))
+            bindings = core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop, self.watch_bind))
             target = core.detect_hypr_config(self.home)
             updates = {
                 "OPENAI_API_KEY": clean_key or None,
@@ -911,8 +916,9 @@ class SetupTUI:
             val = self._edit_field(stdscr, self.t("code"), self.code)
             if val is not None and val.strip():
                 self.code = val.strip()
-        elif item in ("once", "code_bind", "stop"):
-            label = {"once": "deadeye-once", "code_bind": "deadeye-code", "stop": "deadeye-stop"}[item]
+        elif item in ("once", "code_bind", "stop", "watch_bind"):
+            label = {"once": "deadeye-once", "code_bind": "deadeye-code", "stop": "deadeye-stop",
+                     "watch_bind": "deadeye-watch"}[item]
             val = self._edit_field(stdscr, label, getattr(self, item))
             if val is not None:
                 setattr(self, item, val.strip())
@@ -932,7 +938,7 @@ class SetupTUI:
             self.cursor = 0
         elif item == "nav_install":
             try:
-                core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop))
+                core.validate_bindings(core.Bindings(self.once, self.code_bind, self.stop, self.watch_bind))
             except ValueError as exc:
                 self.notice = ("deadeye", f"{self.t('conflict')}: {exc}", True, False)
                 return False
