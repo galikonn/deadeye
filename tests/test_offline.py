@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import base64
 import io
 import subprocess
 import sys
@@ -269,6 +270,22 @@ class BrainTests(unittest.TestCase):
     def test_parse_clamps_coordinates_and_supports_key_list(self) -> None:
         action = brain.parse_action('{"thought":"x","action":"move","x":-10,"y":1004,"text":null,"replace":null,"press_enter":null,"keys":["ctrl","c"],"scroll_y":null,"command":null,"message":null}')
         self.assertEqual((action.x, action.y, action.keys), (0, 1000, ["ctrl", "c"]))
+
+    def test_decide_encodes_shrunk_bytes_as_image(self) -> None:
+        planner = self.planner(settings())
+        jpeg = b"shrunk-jpeg-bytes"
+        planner.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=Mock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"thought":"ok","action":"done","x":null,"y":null,"text":null,"replace":null,"press_enter":null,"keys":null,"scroll_y":null,"command":null,"message":null}'))])))))
+        with patch.object(brain, "_shrink_jpeg", return_value=jpeg):
+            action = planner.decide("task", b"raw", "")
+        self.assertEqual(action.action, "done")
+        payload = planner.client.chat.completions.create.call_args.kwargs["messages"][1]["content"][1]["image_url"]["url"]
+        self.assertEqual(payload, "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"))
+
+    def test_decide_rejects_broken_shrink_contract(self) -> None:
+        planner = self.planner(settings())
+        with patch.object(brain, "_shrink_jpeg", return_value="not-bytes"):
+            with self.assertRaisesRegex(TypeError, "must return bytes"):
+                planner.decide("task", b"raw", "")
 
 
 class MainTests(unittest.TestCase):
